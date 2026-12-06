@@ -1,0 +1,10 @@
+# Build artifacts
+*.exe
+*.o
+*.obj
+*.pdb
+/build/
+/out/
+
+# Local editor settings
+/.vscode/
