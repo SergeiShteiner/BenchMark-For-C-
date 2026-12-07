@@ -1,4 +1,5 @@
 #include "ProcessRunner.hpp"
+#include "ProcessMonitor.hpp"
 #include "../utils/UniqueHandle.hpp"
 
 #include <algorithm>
@@ -291,6 +292,7 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
                              std::stop_token stop)
 {
     RunResult result{};
+    ResourceSnapshot resources{};
     const auto setError = [&](WinError error, const wchar_t* stream = L"") {
         result.errorCode = error.code;
         result.errorOperation = error.operation;
@@ -304,7 +306,7 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
         if (!enabled)
             return;
 
-        const ProcessSnapshot snapshot{result.state, result.pid, result.threadId, result.elapsedMs};
+        const ProcessSnapshot snapshot{result.state, result.pid, result.threadId, result.elapsedMs, resources};
         try
         {
             callback(snapshot);
@@ -394,6 +396,10 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
         return std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - startTime).count();
     };
+    // The control thread already wakes periodically. It can query the same
+    // handle here without a separate thread or the cost of reopening it.
+    ProcessMonitor monitor(process.get());
+    resources = monitor.sample();
     result.elapsedMs = elapsed();
     changeState(ProcessState::Running);
 
@@ -440,6 +446,7 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
         processWait = WaitForSingleObject(process.get(), updateIntervalMs);
         if (processWait == WAIT_TIMEOUT)
         {
+            resources = monitor.sample();
             result.elapsedMs = elapsed();
             notify(callbacks.onUpdate, notifyUpdate, L"onUpdate callback");
         }
@@ -449,8 +456,11 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
         processError = {GetLastError(), L"WaitForSingleObject"};
     else if (processWait == WAIT_OBJECT_0)
     {
-        // Freeze the measurement at exit detection, before draining the pipes.
+        // Freeze execution time before querying final counters and draining
+        // the pipes. The process handle remains valid for the final queries.
         result.elapsedMs = elapsed();
+        result.resources = monitor.finish(result.elapsedMs);
+        resources = monitor.latestSnapshot();
 
         DWORD exitCode = 0;
         if (GetExitCodeProcess(process.get(), &exitCode))

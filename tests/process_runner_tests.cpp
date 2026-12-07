@@ -332,6 +332,9 @@ void testLifecycle(ProcessRunner& runner, const std::filesystem::path& executabl
         checkSuccess(nonInteractive.result);
         require(nonInteractive.out.starts_with("first\r\nthird\r\n[BuildScope] Status: Finished\r\n") &&
                 nonInteractive.out.find("Execution time: ") != std::string::npos &&
+                nonInteractive.out.find("\r\nCPU\r\n") != std::string::npos &&
+                nonInteractive.out.find("\r\nMemory\r\n") != std::string::npos &&
+                nonInteractive.out.find("\r\nI/O (OS-accounted)\r\n") != std::string::npos &&
                 nonInteractive.err == "second\r\n", "Noninteractive CLI output changed unexpectedly");
         std::cout << "T29 passed.\n";
     }

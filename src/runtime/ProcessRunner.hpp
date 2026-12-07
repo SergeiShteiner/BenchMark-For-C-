@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ResourceMetrics.hpp"
+
 #include <filesystem>
 #include <functional>
 #include <stop_token>
@@ -31,12 +33,13 @@ struct ProcessSnapshot
     std::uint32_t pid = 0;
     std::uint32_t threadId = 0;
     double elapsedMs = 0.0;
+    ResourceSnapshot resources{};
 };
 
 struct RunResult{
-    // True when the child exited and its metrics were collected. Capture can
-    // still report an error through errorCode and errorOperation. This also
-    // applies to a confirmed forced stop.
+    // True when the child exited and its exit code and elapsed time were
+    // collected, including a confirmed forced stop. Capture can report an
+    // error separately. Optional resource counters do not affect completion.
     bool completed = false;
 
     std::uint32_t pid = 0;
@@ -54,6 +57,7 @@ struct RunResult{
     // The process lifecycle outcome. Capture and notification errors are
     // reported separately and can accompany Finished or Stopped.
     ProcessState state = ProcessState::Idle;
+    ResourceSummary resources{};
 };
 
 struct ProcessCallbacks{
@@ -70,7 +74,7 @@ struct ProcessCallbacks{
     // concurrently with output callbacks. Snapshots can be copied to retain
     // them. Running announces the PID/TID, then onUpdate reports periodic
     // samples. After a child exits, its terminal state reports the frozen
-    // time once the readers have joined.
+    // time and available exit counters once the readers have joined.
     // A throwing notification is disabled and reported, and monitoring
     // continues. Keep these callbacks unchanged and let them return promptly.
     std::function<void(const ProcessSnapshot&)> onStateChanged{};
