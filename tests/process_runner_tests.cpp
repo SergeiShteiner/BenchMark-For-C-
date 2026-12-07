@@ -229,8 +229,6 @@ void testLifecycle(ProcessRunner& runner, const std::filesystem::path& executabl
         if (snapshot.state == Running)
         {
             UniqueHandle exited(OpenProcess(SYNCHRONIZE, FALSE, snapshot.pid));
-            // Arrange Stop deterministically at the boundary, before the
-            // controller handles the already-signaled process object.
             require(exited.valid() && WaitForSingleObject(exited.get(), 3000) == WAIT_OBJECT_0,
                     "Could not arrange the process-exit race");
             atExit.request_stop();
@@ -326,7 +324,6 @@ void testLifecycle(ProcessRunner& runner, const std::filesystem::path& executabl
     {
         test = "T29";
         const auto cli = std::filesystem::absolute(cliPath);
-        // The outer runner gives the CLI NUL stdin and redirected output.
         const auto nonInteractive = capture(runner, {cli, cli.parent_path(),
                                                    {executable.wstring(), L"--periodic"}});
         checkSuccess(nonInteractive.result);
@@ -407,8 +404,6 @@ int wmain(int argc, wchar_t* argv[])
                 failed.errorOperation == L"CreateProcessW", "Unexpected missing executable error");
 
         test = "T11";
-        // Measure the settled process-wide handle count on both sides.
-        // Runtime cleanup can overlap an immediate snapshot as threads exit.
         std::this_thread::sleep_for(40ms);
         const DWORD before = handleCount();
         for (int i = 0; i < 32; ++i)

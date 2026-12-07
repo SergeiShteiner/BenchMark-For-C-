@@ -8,13 +8,11 @@ namespace
 {
 std::uint64_t fileTimeTicks(FILETIME time) noexcept
 {
-    // FILETIME stores the high and low halves of a 64-bit count of 100 ns units.
     return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
 }
 
 CpuTimes toMilliseconds(process_monitor_detail::CpuCounters counters) noexcept
 {
-    // Convert before adding, so even two full-width tick counts cannot overflow.
     const double user = static_cast<double>(counters.userTicks) / 10000.0;
     const double kernel = static_cast<double>(counters.kernelTicks) / 10000.0;
     return {user, kernel, user + kernel};
@@ -25,8 +23,6 @@ std::optional<CpuUsage> cpuUsage(double cpuMs, double wallMs, std::uint32_t proc
     if (wallMs <= 0.0 || !std::isfinite(wallMs))
         return std::nullopt;
 
-    // GetProcessTimes sums CPU time across threads. 100% is one logical core,
-    // so more than 100% is meaningful. Short readings can also be noisy.
     const double core = (cpuMs / wallMs) * 100.0;
     if (!std::isfinite(core))
         return std::nullopt;
@@ -58,8 +54,6 @@ std::optional<IoRates> process_monitor_detail::intervalIoRates(
         current.writeOperations < previous.writeOperations)
         return std::nullopt;
 
-    // Windows reports cumulative I/O, including pipes and devices. Rates use
-    // integer deltas first, then divide by the actual elapsed seconds.
     const IoRates rates{
         static_cast<double>(current.readBytes - previous.readBytes) / wallSeconds,
         static_cast<double>(current.writeBytes - previous.writeBytes) / wallSeconds,
@@ -88,8 +82,6 @@ ResourceSnapshot ProcessMonitor::sample() noexcept
 
 ResourceSummary ProcessMonitor::finish(double elapsedMs) noexcept
 {
-    // Read lifetime counters with the process handle still open. No interval
-    // rate is calculated here, since the process has already stopped running.
     collect(CounterSource::AtExit);
     if (snapshot_.cpuTimes)
         summary_.averageCpuUsage = cpuUsage(snapshot_.cpuTimes->totalMs, elapsedMs,
@@ -110,8 +102,6 @@ void ProcessMonitor::collect(CounterSource source) noexcept
     FILETIME creation{}, exit{}, kernel{}, user{};
     if (GetProcessTimes(process_, &creation, &exit, &kernel, &user))
     {
-        // The user and kernel fields are cumulative CPU durations. The
-        // creation/exit fields are wall timestamps and aren't used for rates.
         const TimedCpu current{{fileTimeTicks(user), fileTimeTicks(kernel)}, Clock::now()};
         summary_.cpuTimes = snapshot_.cpuTimes = toMilliseconds(current.counters);
         summary_.cpuSource = source;
@@ -140,14 +130,9 @@ void ProcessMonitor::collect(CounterSource source) noexcept
     memory.cb = sizeof(memory);
     if (GetProcessMemoryInfo(process_, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), memory.cb))
     {
-        // Working Set counts resident pages, including shared pages. Private
-        // commit measures committed private memory, including nonresident pages.
         snapshot_.memory = MemoryCounters{memory.WorkingSetSize, memory.PeakWorkingSetSize,
                                           memory.PrivateUsage, memory.PageFaultCount};
         auto& accumulated = summary_.memory;
-        // The lifetime peak is the OS counter. At exit, live Working Set and
-        // private commit can already have been reclaimed, so preserve the
-        // last live readings for those fields.
         accumulated.peakWorkingSetBytes = memory.PeakWorkingSetSize;
         accumulated.pageFaultCount = memory.PageFaultCount;
         accumulated.peakAndFaultsSource = source;

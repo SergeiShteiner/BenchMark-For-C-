@@ -94,7 +94,6 @@ public:
             return {ERROR_NO_SYSTEM_RESOURCES, L"std::jthread"};
         }
 
-        // Wait until the worker has published a real Win32 thread handle.
         std::unique_lock lock(mutex_);
         changed_.wait(lock, [this] { return ready_; });
         return startupError_;
@@ -110,10 +109,6 @@ public:
         std::unique_lock lock(mutex_);
         drainRequested_ = true;
 
-        // The worker sets blockingRead_ before entering ReadFile. If Windows
-        // has not seen the request yet, it can report ERROR_NOT_FOUND. The
-        // timed wait releases the mutex so the reader can acknowledge drain;
-        // holding the mutex during cancellation keeps it out of callback I/O.
         while (blockingRead_)
         {
             if (CancelSynchronousIo(threadHandle_.get()))
@@ -132,7 +127,6 @@ public:
         worker_.join();
     }
 
-    // These results are read by the caller only after join().
     WinError error() const noexcept
     {
         return captureError_.code ? captureError_ : cancellationError_;
@@ -146,7 +140,6 @@ public:
 private:
     void readOutput(UniqueHandle pipe, const std::function<void(std::string_view)>& callback)
     {
-        // MinGW's std::jthread::native_handle() need not be a Win32 HANDLE.
         HANDLE handle = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, GetCurrentThreadId());
         const DWORD openError = handle ? ERROR_SUCCESS : GetLastError();
         {
@@ -176,7 +169,6 @@ private:
                 }
                 catch (...)
                 {
-                    // Keep the pipe flowing even if the consumer has failed.
                     captureError_ = {ERROR_UNHANDLED_EXCEPTION, L"output callback"};
                     deliver = false;
                 }
@@ -214,9 +206,6 @@ private:
             emit(count);
         }
 
-        // Only this worker reads the pipe. After child exit the snapshot
-        // covers its remaining buffered bytes even if a descendant keeps
-        // writing. Never wait for new bytes during this phase.
         DWORD remaining = 0;
         if (!PeekNamedPipe(pipe.get(), nullptr, 0, nullptr, &remaining, nullptr))
         {
@@ -238,8 +227,6 @@ private:
             remaining -= count;
         }
 
-        // A slow callback can also use up the grace period. Warn only if EOF
-        // is still unavailable after the snapshot has been fully consumed.
         if (PeekNamedPipe(pipe.get(), nullptr, 0, nullptr, nullptr, nullptr))
             mayBeIncomplete_ = true;
         else
@@ -262,7 +249,7 @@ private:
     WinError startupError_;
     WinError captureError_;
     WinError cancellationError_;
-    std::jthread worker_; // Joins before the state above is destroyed.
+    std::jthread worker_;
 };
 
 std::wstring quoteArgument(std::wstring_view argument)
@@ -277,7 +264,6 @@ std::wstring quoteArgument(std::wstring_view argument)
             continue;
         }
 
-        // Before a quote, double the literal backslashes and escape the quote.
         quoted.append(character == L'"' ? 2 * backslashes + 1 : backslashes, L'\\');
         quoted += character;
         backslashes = 0;
@@ -336,8 +322,6 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
         commandLine += quoteArgument(argument);
     }
 
-    // Declare the pipes after the readers. On launch/setup failure, the pipe
-    // writers close before the readers' jthread destructors join.
     PipeReader stdoutReader;
     PipeReader stderrReader;
     Pipe stdoutPipe;
@@ -353,8 +337,6 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
     if (!childInput.valid())
         return failStart({GetLastError(), L"CreateFileW (NUL)"});
 
-    // bInheritHandles must be TRUE for std handles. The attribute list limits
-    // this launch to the two pipe writers and the NUL input handle.
     std::array inherited{childInput.get(), stdoutPipe.write.get(), stderrPipe.write.get()};
     HandleList handleList;
     if (const auto error = handleList.initialize(inherited); error.code)
@@ -387,7 +369,6 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
     result.threadId = processInfo.dwThreadId;
     thread.reset();
 
-    // EOF is observable only after every copy of the write handle is closed.
     stdoutPipe.write.reset();
     stderrPipe.write.reset();
     childInput.reset();
@@ -396,8 +377,6 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
         return std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - startTime).count();
     };
-    // The control thread already wakes periodically. It can query the same
-    // handle here without a separate thread or the cost of reopening it.
     ProcessMonitor monitor(process.get());
     resources = monitor.sample();
     result.elapsedMs = elapsed();
@@ -409,12 +388,8 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
     DWORD processWait = WaitForSingleObject(process.get(), 0);
     while (processWait == WAIT_TIMEOUT)
     {
-        // The token latches Stop even during Starting. Only this thread
-        // touches the process HANDLE, and it attempts termination at most once.
         if (stop.stop_requested())
         {
-            // A callback or another thread may request Stop while the child
-            // is exiting. Give an already-signaled process precedence.
             processWait = WaitForSingleObject(process.get(), 0);
             if (processWait != WAIT_TIMEOUT)
                 break;
@@ -424,15 +399,11 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
                 terminationAccepted = true;
                 result.elapsedMs = elapsed();
                 changeState(ProcessState::Stopping);
-                // TerminateProcess initiates shutdown asynchronously. Windows
-                // signals the process object once termination is complete.
                 processWait = WaitForSingleObject(process.get(), INFINITE);
             }
             else
             {
                 const DWORD error = GetLastError();
-                // A process that exited between the check and TerminateProcess
-                // can produce ACCESS_DENIED. Recheck the process object.
                 if (error == ERROR_ACCESS_DENIED)
                     processWait = WaitForSingleObject(process.get(), 0);
                 if (processWait == WAIT_TIMEOUT)
@@ -441,8 +412,6 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
             break;
         }
 
-        // Block between samples. Time is measured from the clock on each
-        // wakeup, so callback and scheduler delays do not cause drift.
         processWait = WaitForSingleObject(process.get(), updateIntervalMs);
         if (processWait == WAIT_TIMEOUT)
         {
@@ -456,8 +425,6 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
         processError = {GetLastError(), L"WaitForSingleObject"};
     else if (processWait == WAIT_OBJECT_0)
     {
-        // Freeze execution time before querying final counters and draining
-        // the pipes. The process handle remains valid for the final queries.
         result.elapsedMs = elapsed();
         result.resources = monitor.finish(result.elapsedMs);
         resources = monitor.latestSnapshot();
@@ -491,8 +458,6 @@ RunResult ProcessRunner::run(const ProcessConfig& config, const ProcessCallbacks
 
     result.stdoutMayBeIncomplete = stdoutReader.mayBeIncomplete();
     result.stderrMayBeIncomplete = stderrReader.mayBeIncomplete();
-    // The control thread emits one terminal state after readers are joined.
-    // An ordinary exit with code 1223 is Finished unless Stop was accepted.
     if (!result.completed)
         changeState(ProcessState::Failed);
     else if (terminationAccepted && result.exitCode == ERROR_CANCELLED)

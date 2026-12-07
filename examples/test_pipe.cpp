@@ -13,15 +13,12 @@ int main()
 
     HANDLE readHandle = nullptr;
     HANDLE writeHandle = nullptr;
-    // Both endpoints stay in this process, so no inheritable handles are needed.
     if (!CreatePipe(&readHandle, &writeHandle, nullptr, 0))
         return fail("CreatePipe", GetLastError());
 
     UniqueHandle pipeRead(readHandle);
     UniqueHandle pipeWrite(writeHandle);
 
-    // This small message fits in the pipe buffer. For larger transfers a
-    // separate reader must drain the pipe while WriteFile is running.
     constexpr std::string_view message = "Hello through an anonymous pipe!\n";
     DWORD written = 0;
     if (!WriteFile(pipeWrite.get(), message.data(), static_cast<DWORD>(message.size()),
@@ -30,8 +27,6 @@ int main()
     if (written != message.size())
         return fail("WriteFile (short write)", ERROR_WRITE_FAULT);
 
-    // Without this close, the read after the last byte would block waiting
-    // for a write. All copies of the write handle must be closed to see EOF.
     pipeWrite.reset();
 
     std::array<char, 8> buffer;
@@ -43,11 +38,10 @@ int main()
         {
             const DWORD error = GetLastError();
             if (error == ERROR_BROKEN_PIPE)
-                return 0; // The writer is closed and all buffered bytes were read.
+                return 0;
             return fail("ReadFile", error);
         }
 
-        // ReadFile returns a byte count and may split the message anywhere.
         std::cout.write(buffer.data(), count);
     }
 }

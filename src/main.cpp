@@ -121,7 +121,6 @@ int wmain(int argc, wchar_t* argv[])
         config.arguments.emplace_back(argv[i]);
     }
 
-    // Text mode would translate LF bytes already supplied by the child.
     if (_setmode(_fileno(stdout), _O_BINARY) == -1 ||
         _setmode(_fileno(stderr), _O_BINARY) == -1)
     {
@@ -171,8 +170,6 @@ int wmain(int argc, wchar_t* argv[])
         }
         callbacks.onUpdate = [&, atConsoleLineBoundary, liveStatus, displayedSeconds = 0ULL]
                              (const ProcessSnapshot& snapshot) mutable {
-            // Check input before locking output. A reader can be stalled in
-            // the sink, but that must not prevent the controller from taking Q.
             for (int keys = 0; keys < 16 && _kbhit(); ++keys)
             {
                 const int key = _getch();
@@ -181,7 +178,6 @@ int wmain(int argc, wchar_t* argv[])
                     stop.request_stop();
                     return;
                 }
-                // Skip the scan code of an extended key as part of the pair.
                 if (key == 0 || key == 0xe0)
                     _getch();
             }
@@ -193,8 +189,6 @@ int wmain(int argc, wchar_t* argv[])
             if (seconds == displayedSeconds)
                 return;
 
-            // Skip a sample if an output write is in flight or the child
-            // has left a partial line visible on the console.
             std::unique_lock lock(outputMutex, std::try_to_lock);
             if (!lock.owns_lock() || !atConsoleLineBoundary())
                 return;
@@ -224,7 +218,6 @@ int wmain(int argc, wchar_t* argv[])
 
     if (result.completed)
     {
-        // The readers are joined. Keep the report readable after a partial line.
         if (stdoutNeedsNewline)
             std::fputs("\r\n", stdout);
         std::printf("[BuildScope] Status: %s\r\n",

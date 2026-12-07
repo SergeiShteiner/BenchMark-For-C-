@@ -45,7 +45,7 @@ struct IoRates
 struct MonitorError
 {
     std::uint32_t code;
-    const char* operation; // Points to a string literal.
+    const char* operation;
 };
 
 struct MonitorErrors
@@ -58,14 +58,13 @@ struct MonitorErrors
 
 struct ResourceSnapshot
 {
-    // Missing optionals mean no usable measurement. A measured zero is valid.
     std::optional<CpuTimes> cpuTimes{};
     std::optional<CpuUsage> cpuUsage{};
     std::optional<MemoryCounters> memory{};
     std::optional<IoCounters> io{};
     std::optional<IoRates> ioRates{};
     std::optional<std::uint32_t> logicalProcessorCount{};
-    MonitorErrors errors{}; // Failures in this sample.
+    MonitorErrors errors{};
 };
 
 enum class CounterSource
@@ -77,8 +76,6 @@ enum class CounterSource
 
 struct MemorySummary
 {
-    // Current memory can be released at exit. These values come from the
-    // last successful live query, and the maximum covers live samples.
     std::optional<std::uint64_t> lastWorkingSetBytes{};
     std::optional<std::uint64_t> lastPrivateUsageBytes{};
     std::optional<std::uint64_t> maxObservedPrivateUsageBytes{};
@@ -102,7 +99,5 @@ struct ResourceSummary
     CounterSource ioSource = CounterSource::Unavailable;
     std::optional<IoRates> averageIoRates{};
 
-    // Most recent failure in each group, even if a later sample succeeded.
-    // Lifetime averages require counters collected at exit.
     MonitorErrors errors{};
 };

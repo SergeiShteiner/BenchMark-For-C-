@@ -13,8 +13,6 @@ struct CpuCounters
     std::uint64_t kernelTicks;
 };
 
-// Separate calculations so counter resets and extreme values can be tested
-// without relying on process load or Windows timer resolution.
 std::optional<CpuUsage> intervalCpuUsage(CpuCounters previous, CpuCounters current,
                                         double wallMs, std::uint32_t logicalProcessorCount) noexcept;
 std::optional<IoRates> intervalIoRates(const IoCounters& previous, const IoCounters& current,
@@ -24,7 +22,6 @@ std::optional<IoRates> intervalIoRates(const IoCounters& previous, const IoCount
 class ProcessMonitor
 {
 public:
-    // Borrowed handle owned by ProcessRunner. All calls are on its control thread.
     explicit ProcessMonitor(HANDLE process) noexcept;
 
     ResourceSnapshot sample() noexcept;

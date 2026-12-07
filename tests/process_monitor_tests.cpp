@@ -18,8 +18,6 @@ enum class MemoryFault
     AtExit
 };
 
-// Link this test only with --wrap=K32GetProcessMemoryInfo. Production calls
-// the Windows API directly, and CPU and I/O still query the actual child here.
 thread_local MemoryFault memoryFault = MemoryFault::None;
 }
 

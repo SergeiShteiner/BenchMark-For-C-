@@ -63,12 +63,11 @@ void exerciseCpu(std::size_t threadCount)
         workers.reserve(threadCount);
         for (std::size_t i = 0; i < threadCount; ++i)
             workers.emplace_back([&, i] { results[i] = calculateUntil(deadline, i + 1); });
-    } // Join before using the results.
+    }
 
     std::uint64_t checksum = 0;
     for (const auto value : results)
         checksum ^= value;
-    // The calculation has a visible result even in an optimized build.
     std::cout << "CPU threads: " << threadCount << ", checksum: " << checksum << std::endl;
 }
 
@@ -86,7 +85,6 @@ auto allocateAndTouch(std::size_t mebibytes)
 
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
-    // Force a write to each committed page even with compiler optimizations.
     auto* const pages = static_cast<volatile char*>(memory.get());
     for (std::size_t offset = 0; offset < size; offset += system.dwPageSize)
         pages[offset] = 1;
@@ -121,7 +119,6 @@ void exerciseIo(std::size_t mebibytes)
                 throw std::system_error(GetLastError(), std::system_category(), write ? "WriteFile" : "ReadFile");
             if (count != size)
                 throw std::runtime_error("Short test file transfer");
-            // Spread activity across multiple monitoring intervals.
             std::this_thread::sleep_for(20ms);
         }
     };
@@ -155,7 +152,6 @@ void flood(std::FILE* stream, char value)
     std::array<char, 16384> block;
     block.fill(value);
     const auto deadline = std::chrono::steady_clock::now() + 5s;
-    // Keep the pipe busy until Stop. The deadline lets a failing test finish.
     while (std::chrono::steady_clock::now() < deadline)
     {
         if (std::fwrite(block.data(), 1, block.size(), stream) != block.size() ||
@@ -274,7 +270,6 @@ int runScenario(int argc, wchar_t* argv[])
         exerciseCpu(amountArgument(argc, argv, 4));
     else if (mode == L"--memory")
     {
-        // Give the monitor time to collect a pre-allocation baseline.
         std::this_thread::sleep_for(350ms);
         const auto memory = allocateAndTouch(amountArgument(argc, argv, 64));
         std::this_thread::sleep_for(2s);
