@@ -1,4 +1,5 @@
 #include <iostream>
+#include <array>
 #include <thread>
 #include <chrono>
 #include <string>
@@ -31,6 +32,20 @@ bool writeLarge(std::FILE* stream, unsigned char seed)
             return false;
     }
     return std::fflush(stream) == 0;
+}
+
+void flood(std::FILE* stream, char value)
+{
+    std::array<char, 16384> block;
+    block.fill(value);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    // Keep the pipe busy until Stop. The deadline lets a failing test finish.
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (std::fwrite(block.data(), 1, block.size(), stream) != block.size() ||
+            std::fflush(stream) != 0)
+            break;
+    }
 }
 
 int spawnPipeHolder(const wchar_t* executable)
@@ -94,6 +109,22 @@ int runScenario(int argc, wchar_t* argv[])
         return 0;
     else if (mode == L"--exit-code")
         return 37;
+    else if (mode == L"--exit-cancelled")
+        return ERROR_CANCELLED;
+    else if (mode == L"--long")
+    {
+        std::cout << "ready\n" << std::flush;
+        std::this_thread::sleep_for(5s);
+    }
+    else if (mode == L"--flood-stdout")
+        flood(stdout, 'O');
+    else if (mode == L"--flood-stderr")
+        flood(stderr, 'E');
+    else if (mode == L"--flood-both")
+    {
+        std::jthread writer([] { flood(stdout, 'O'); });
+        flood(stderr, 'E');
+    }
     else if (mode == L"--args")
     {
         if (argc != 6 || argv[2] != std::wstring_view(L"two words") ||
@@ -139,7 +170,6 @@ int wmain(int argc, wchar_t* argv[])
           << std::filesystem::current_path()
           << std::endl;
 
-          
     int steps = 5;
 
     if (argc > 1)

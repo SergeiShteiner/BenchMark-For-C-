@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <stop_token>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -13,9 +14,29 @@ struct ProcessConfig{
     std::vector<std::wstring> arguments;
 };
 
+enum class ProcessState
+{
+    Idle,
+    Starting,
+    Running,
+    Stopping,
+    Finished,
+    Stopped,
+    Failed
+};
+
+struct ProcessSnapshot
+{
+    ProcessState state = ProcessState::Idle;
+    std::uint32_t pid = 0;
+    std::uint32_t threadId = 0;
+    double elapsedMs = 0.0;
+};
+
 struct RunResult{
     // True when the child exited and its metrics were collected. Capture can
-    // still report an error through errorCode and errorOperation.
+    // still report an error through errorCode and errorOperation. This also
+    // applies to a confirmed forced stop.
     bool completed = false;
 
     std::uint32_t pid = 0;
@@ -29,6 +50,10 @@ struct RunResult{
 
     bool stdoutMayBeIncomplete = false;
     bool stderrMayBeIncomplete = false;
+
+    // The process lifecycle outcome. Capture and notification errors are
+    // reported separately and can accompany Finished or Stopped.
+    ProcessState state = ProcessState::Idle;
 };
 
 struct ProcessCallbacks{
@@ -40,9 +65,23 @@ struct ProcessCallbacks{
     // An empty callback discards that stream while still draining the pipe.
     std::function<void(std::string_view)> onStdout;
     std::function<void(std::string_view)> onStderr;
+
+    // Both notifications run serially on the thread calling run(), possibly
+    // concurrently with output callbacks. Snapshots can be copied to retain
+    // them. Running announces the PID/TID, then onUpdate reports periodic
+    // samples. After a child exits, its terminal state reports the frozen
+    // time once the readers have joined.
+    // A throwing notification is disabled and reported, and monitoring
+    // continues. Keep these callbacks unchanged and let them return promptly.
+    std::function<void(const ProcessSnapshot&)> onStateChanged{};
+    std::function<void(const ProcessSnapshot&)> onUpdate{};
 };
 
 class ProcessRunner{
 public:
-    RunResult run(const ProcessConfig& config, const ProcessCallbacks& callbacks = {});
+    // Pass a fresh stop token for each cancellable run. Stop requests are
+    // thread-safe, sticky and observed after CreateProcessW succeeds, including
+    // requests made during Starting. A forced stop uses ERROR_CANCELLED (1223).
+    RunResult run(const ProcessConfig& config, const ProcessCallbacks& callbacks = {},
+                  std::stop_token stop = {});
 };
