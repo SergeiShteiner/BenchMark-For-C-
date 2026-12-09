@@ -1,6 +1,6 @@
 # BuildScope
 
-BuildScope is a C++20 command-line tool for measuring the runtime and resource usage of Windows programs. It launches an executable, streams its stdout and stderr, and prints a summary when the process exits. It can monitor numerical solvers and other compute workloads without changes to their source code.
+BuildScope is a C++20 command-line tool for measuring GCC builds and the runtime and resource usage of Windows programs. It can time individual compilation steps and linking, or launch an executable, stream its output, and report its resource usage.
 
 ## Features
 
@@ -8,6 +8,7 @@ BuildScope is a C++20 command-line tool for measuring the runtime and resource u
 - Stream stdout and stderr separately as output arrives.
 - Show elapsed time, CPU usage, memory working set, and I/O rates live.
 - Report the PID, TID, exit code, execution time, and resource counters.
+- Build multiple C++ source files with GCC and report the time per file, linking time, and total build time.
 - Press **Q** in an interactive console to force the process to stop. Its output files may be incomplete after a forced stop.
 
 ## Build
@@ -20,7 +21,7 @@ Run these commands from the repository root.
 New-Item -ItemType Directory -Force build | Out-Null
 $buildScopeFlags = @('-std=c++20', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '-O2', '-g')
 
-g++ @buildScopeFlags -municode src/main.cpp src/runtime/ProcessRunner.cpp src/runtime/ProcessMonitor.cpp -o build/BuildScope.exe
+g++ @buildScopeFlags -municode src/main.cpp src/build/GccCompiler.cpp src/runtime/ProcessRunner.cpp src/runtime/ProcessMonitor.cpp -o build/BuildScope.exe
 g++ @buildScopeFlags -municode examples/test_process.cpp -o "build/test child.exe"
 ```
 
@@ -29,18 +30,41 @@ g++ @buildScopeFlags -municode examples/test_process.cpp -o "build/test child.ex
 The mixed workload performs calculations, allocates memory, and writes and reads a temporary file.
 
 ```powershell
-.\build\BuildScope.exe ".\build\test child.exe" --mixed
+.\build\BuildScope.exe run ".\build\test child.exe" --mixed
 ```
 
 To exercise individual resources, replace `--mixed` with `--cpu-single`, `--cpu-multi 4`, `--memory 64`, or `--io 24`. Pass `10` to print ten steps at one-second intervals and try stopping the process with **Q**.
 
-To monitor your own program, pass the path to its executable followed by any arguments.
+To monitor your own program, pass the path to its executable followed by any arguments. The `run` command is optional.
 
 ```powershell
-.\build\BuildScope.exe .\solver.exe
+.\build\BuildScope.exe run .\my-program.exe .\input.txt
 ```
 
-The child process runs in the directory containing its executable. In this example, a solver that opens `bodies.txt` by name will look for it next to `solver.exe`. If the solver takes an input file as an argument, append `.\bodies.txt` to the command. The child's standard input is connected to `NUL`.
+The child process runs in the directory containing its executable. In this example, the program resolves `.\input.txt` relative to that directory. The child's standard input is connected to `NUL`.
+
+## Measure a GCC build
+
+The [multi-file example](examples/multi_file) builds three translation units, including two named `step.cpp` in different directories. The linked program prints `Example result: 42`.
+
+```powershell
+$gccPath = (Get-Command g++ -CommandType Application).Source
+$buildDir = (Resolve-Path .\build).Path
+$exampleArgs = @(
+    'build', '--compiler', $gccPath, '--project-dir', '.\examples\multi_file',
+    '--object-dir', "$buildDir\example-obj", '-o', "$buildDir\example.exe",
+    '--cflag', '-std=c++20', '--cflag', '-O2', '--cflag', '-I', '--cflag', 'include files',
+    '--ldflag', '-static-libgcc', '--', 'main.cpp', 'mesh/step.cpp', 'physics/step.cpp'
+)
+.\build\BuildScope.exe @exampleArgs
+.\build\BuildScope.exe run .\build\example.exe
+```
+
+Specify the compiler path from the invoking directory. Source paths and relative object and output paths are resolved from `--project-dir`, which defaults to the current directory. The default object directory is `build/obj` within the project. Repeat `--cflag` and `--ldflag` for each GCC argument and list the sources after `--`.
+
+BuildScope compiles the sources sequentially in a fresh object directory. `Build time` covers the entire build, `Summed compilation time` adds the durations of individual compilation steps, and `Linking time` measures the separate linker invocation. A successful build keeps its object files and places the executable at the requested output path.
+
+Press **Q** in an interactive console to cancel the active GCC driver and skip the remaining stages. GCC subprocesses can take longer to exit.
 
 ## Reading the report
 
@@ -53,7 +77,7 @@ The child process runs in the directory containing its executable. In this examp
 
 Metrics cover the process BuildScope launches directly. Measuring computation and file output separately requires timers inside the monitored program. If a metric is unavailable, the report shows `N/A` or labels the last successful sample.
 
-## Tests
+## Runtime tests
 
 Run the following commands in the same PowerShell session after building. The space in `test child.exe` lets the tests check argument quoting for executable paths.
 
@@ -71,6 +95,7 @@ g++ @buildScopeFlags -municode tests/process_monitor_tests.cpp src/runtime/Proce
 
 - [src/main.cpp](src/main.cpp) — command-line interface.
 - [src/runtime](src/runtime) — process launch, lifecycle control, stream capture, and resource monitoring.
+- [src/build](src/build) — GCC compilation and linking.
 - [src/utils/UniqueHandle.hpp](src/utils/UniqueHandle.hpp) — RAII wrapper for Windows handles.
-- [examples](examples) — IPC examples and test workloads.
-- [tests](tests) — automated checks T01–T48.
+- [examples](examples) — the multi-file GCC project, IPC examples, and runtime workloads.
+- [tests](tests) — runtime checks T01–T48.

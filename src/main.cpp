@@ -1,3 +1,4 @@
+#include "build/GccCompiler.hpp"
 #include "runtime/ProcessRunner.hpp"
 
 #include <array>
@@ -17,6 +18,179 @@ bool isConsole(DWORD standardHandle)
 {
     DWORD mode = 0;
     return GetConsoleMode(GetStdHandle(standardHandle), &mode) != FALSE;
+}
+
+struct ConsoleOutput
+{
+    std::mutex mutex;
+    bool stdoutNeedsNewline = false;
+    bool stderrNeedsNewline = false;
+
+    ProcessCallbacks callbacks()
+    {
+        return {
+            [this](std::string_view bytes) { write(stdout, bytes, stdoutNeedsNewline); },
+            [this](std::string_view bytes) { write(stderr, bytes, stderrNeedsNewline); }
+        };
+    }
+
+    void finishLines()
+    {
+        if (stdoutNeedsNewline)
+            std::fputs("\r\n", stdout);
+        if (stderrNeedsNewline)
+            std::fputs("\r\n", stderr);
+        stdoutNeedsNewline = false;
+        stderrNeedsNewline = false;
+    }
+
+private:
+    void write(std::FILE* stream, std::string_view bytes, bool& needsNewline)
+    {
+        std::lock_guard lock(mutex);
+        if (std::fwrite(bytes.data(), 1, bytes.size(), stream) != bytes.size() ||
+            std::fflush(stream) != 0)
+            throw std::runtime_error("Could not forward child output");
+        needsNewline = bytes.back() != '\n';
+    }
+};
+
+void pollStopKey(std::stop_source& stop)
+{
+    for (int keys = 0; keys < 16 && _kbhit(); ++keys)
+    {
+        const int key = _getch();
+        if (key == 'q' || key == 'Q')
+        {
+            stop.request_stop();
+            return;
+        }
+        if (key == 0 || key == 0xe0)
+            _getch();
+    }
+}
+
+void printUsage(std::FILE* stream)
+{
+    std::fputs("Usage: BuildScope.exe [run] <executable> [arguments...]\n"
+               "       BuildScope.exe build --compiler <g++.exe> -o <output.exe>\n"
+               "           [--project-dir <dir>] [--object-dir <dir>]\n"
+               "           [--cflag <arg>]... [--ldflag <arg>]... -- <source.cpp>...\n",
+               stream);
+}
+
+bool parseBuildOptions(int argc, wchar_t* argv[], BuildConfig& config)
+{
+    for (int i = 2; i < argc; ++i)
+    {
+        const std::wstring_view option = argv[i];
+        if (option == L"--")
+        {
+            for (++i; i < argc; ++i)
+                config.sources.emplace_back(argv[i]);
+            break;
+        }
+        if (i + 1 == argc)
+            return false;
+        const auto* value = argv[++i];
+        if (option == L"--compiler")
+            config.compiler = value;
+        else if (option == L"-o")
+            config.output = value;
+        else if (option == L"--project-dir")
+            config.workingDirectory = value;
+        else if (option == L"--object-dir")
+            config.objectDirectory = value;
+        else if (option == L"--cflag")
+            config.compileFlags.emplace_back(value);
+        else if (option == L"--ldflag")
+            config.linkFlags.emplace_back(value);
+        else
+            return false;
+    }
+    return !config.compiler.empty() && !config.output.empty() && !config.sources.empty();
+}
+
+std::string displayPath(const std::filesystem::path& path)
+{
+    const auto utf8 = path.generic_u8string();
+    return {utf8.begin(), utf8.end()};
+}
+
+void reportProcessErrors(const RunResult& result)
+{
+    if (result.stdoutMayBeIncomplete)
+        std::fputs("Warning: stdout remained open after the child exited.\r\n", stderr);
+    if (result.stderrMayBeIncomplete)
+        std::fputs("Warning: stderr remained open after the child exited.\r\n", stderr);
+    if (result.errorCode != 0)
+        std::fprintf(stderr, "%ls failed. Error: %u\r\n", result.errorOperation.c_str(),
+                     static_cast<unsigned>(result.errorCode));
+}
+
+int runBuild(const BuildConfig& config, ConsoleOutput& output)
+{
+    std::stop_source stop;
+    const bool interactive = isConsole(STD_INPUT_HANDLE);
+    BuildCallbacks callbacks;
+    callbacks.process = output.callbacks();
+    if (interactive)
+    {
+        if (isConsole(STD_ERROR_HANDLE))
+            std::fputs("[BuildScope] Press Q to cancel the build.\r\n", stderr);
+        callbacks.process.onUpdate = [&](const ProcessSnapshot&) { pollStopKey(stop); };
+    }
+    callbacks.onStep = [&](const BuildStep& step, const RunResult* process) {
+        if (interactive)
+            pollStopKey(stop);
+        if (!process)
+        {
+            if (stop.stop_requested())
+                return;
+            if (step.phase == BuildPhase::Compile)
+                std::printf("[%zu/%zu] Compiling %s ...\r\n", step.number, step.total,
+                            displayPath(step.source).c_str());
+            else
+                std::fputs("Linking ...\r\n", stdout);
+        }
+        else
+        {
+            output.finishLines();
+            if (process->completed)
+                std::printf("  %.3f ms (exit code %u)\r\n", process->elapsedMs,
+                            static_cast<unsigned>(process->exitCode));
+            else
+                std::fputs("  Process did not complete.\r\n", stdout);
+            reportProcessErrors(*process);
+        }
+        std::fflush(stdout);
+    };
+
+    GccCompiler compiler;
+    const auto result = compiler.build(config, callbacks, stop.get_token());
+    if (!result.error.empty())
+        std::fprintf(stderr, "Build error: %s\r\n", result.error.c_str());
+
+    std::printf("\r\nBuild time: %.3f ms\r\nSummed compilation time: %.3f ms\r\n",
+                result.elapsedMs, result.compilationMs);
+    if (result.linking && result.linking->pid != 0)
+        std::printf("Linking time: %.3f ms\r\n", result.linking->elapsedMs);
+    else
+        std::fputs("Linking time: N/A\r\n", stdout);
+    std::printf("Compiled files: %zu/%zu\r\n", result.compiledCount, config.sources.size());
+    switch (result.status)
+    {
+    case BuildStatus::Success:
+        std::fputs("Status: Success\r\n", stdout);
+        return 0;
+    case BuildStatus::Cancelled:
+        std::fputs("Status: Cancelled\r\n", stdout);
+        return 2;
+    case BuildStatus::Failed:
+        std::fputs("Status: Failed\r\n", stdout);
+        return 1;
+    }
+    return 1;
 }
 
 template<typename Group, typename Value>
@@ -104,21 +278,15 @@ int wmain(int argc, wchar_t* argv[])
 {
     if (argc < 2)
     {
-        std::fputs("Usage: BuildScope.exe <executable> [arguments...]\n", stderr);
+        printUsage(stderr);
         return 1;
     }
 
-    ProcessConfig config;
-
-    config.executable =
-        std::filesystem::absolute(argv[1]);
-
-    config.workingDirectory =
-        config.executable.parent_path();
-
-    for (int i = 2; i < argc; ++i)
+    const std::wstring_view mode = argv[1];
+    if (mode == L"--help")
     {
-        config.arguments.emplace_back(argv[i]);
+        printUsage(stdout);
+        return 0;
     }
 
     if (_setmode(_fileno(stdout), _O_BINARY) == -1 ||
@@ -128,29 +296,38 @@ int wmain(int argc, wchar_t* argv[])
         return 1;
     }
 
-    std::mutex outputMutex;
-    bool stdoutNeedsNewline = false;
-    bool stderrNeedsNewline = false;
-    const auto write = [&](std::FILE* stream, std::string_view bytes, bool& needsNewline) {
-        std::lock_guard lock(outputMutex);
-        if (std::fwrite(bytes.data(), 1, bytes.size(), stream) != bytes.size() ||
-            std::fflush(stream) != 0)
-            throw std::runtime_error("Could not forward child output");
+    ConsoleOutput output;
+    if (mode == L"build")
+    {
+        BuildConfig config;
+        if (!parseBuildOptions(argc, argv, config))
+        {
+            printUsage(stderr);
+            return 1;
+        }
+        return runBuild(config, output);
+    }
 
-        needsNewline = bytes.back() != '\n';
-    };
+    const int executableIndex = mode == L"run" ? 2 : 1;
+    if (executableIndex == argc)
+    {
+        printUsage(stderr);
+        return 1;
+    }
+    ProcessConfig config;
+    config.executable = std::filesystem::absolute(argv[executableIndex]);
+    config.workingDirectory = config.executable.parent_path();
+    for (int i = executableIndex + 1; i < argc; ++i)
+        config.arguments.emplace_back(argv[i]);
 
-    ProcessCallbacks callbacks{
-        [&](std::string_view bytes) { write(stdout, bytes, stdoutNeedsNewline); },
-        [&](std::string_view bytes) { write(stderr, bytes, stderrNeedsNewline); }
-    };
+    auto callbacks = output.callbacks();
     std::stop_source stop;
     if (isConsole(STD_INPUT_HANDLE))
     {
         const bool liveStatus = isConsole(STD_ERROR_HANDLE);
         const bool stdoutIsConsole = liveStatus && isConsole(STD_OUTPUT_HANDLE);
-        const auto atConsoleLineBoundary = [&stdoutNeedsNewline, &stderrNeedsNewline, stdoutIsConsole] {
-            return !stderrNeedsNewline && (!stdoutIsConsole || !stdoutNeedsNewline);
+        const auto atConsoleLineBoundary = [&output, stdoutIsConsole] {
+            return !output.stderrNeedsNewline && (!stdoutIsConsole || !output.stdoutNeedsNewline);
         };
         if (liveStatus)
         {
@@ -159,7 +336,7 @@ int wmain(int argc, wchar_t* argv[])
             callbacks.onStateChanged = [&, atConsoleLineBoundary](const ProcessSnapshot& snapshot) {
                 if (snapshot.state != ProcessState::Running)
                     return;
-                std::unique_lock lock(outputMutex, std::try_to_lock);
+                std::unique_lock lock(output.mutex, std::try_to_lock);
                 if (lock.owns_lock() && atConsoleLineBoundary())
                 {
                     std::fprintf(stderr, "[BuildScope] PID: %u\r\n[BuildScope] Status: Running\r\n",
@@ -170,26 +347,15 @@ int wmain(int argc, wchar_t* argv[])
         }
         callbacks.onUpdate = [&, atConsoleLineBoundary, liveStatus, displayedSeconds = 0ULL]
                              (const ProcessSnapshot& snapshot) mutable {
-            for (int keys = 0; keys < 16 && _kbhit(); ++keys)
-            {
-                const int key = _getch();
-                if (key == 'q' || key == 'Q')
-                {
-                    stop.request_stop();
-                    return;
-                }
-                if (key == 0 || key == 0xe0)
-                    _getch();
-            }
-
-            if (!liveStatus)
+            pollStopKey(stop);
+            if (stop.stop_requested() || !liveStatus)
                 return;
             const auto ms = static_cast<unsigned long long>(snapshot.elapsedMs);
             const auto seconds = ms / 1000;
             if (seconds == displayedSeconds)
                 return;
 
-            std::unique_lock lock(outputMutex, std::try_to_lock);
+            std::unique_lock lock(output.mutex, std::try_to_lock);
             if (!lock.owns_lock() || !atConsoleLineBoundary())
                 return;
 
@@ -218,7 +384,7 @@ int wmain(int argc, wchar_t* argv[])
 
     if (result.completed)
     {
-        if (stdoutNeedsNewline)
+        if (output.stdoutNeedsNewline)
             std::fputs("\r\n", stdout);
         std::printf("[BuildScope] Status: %s\r\n",
                     result.state == ProcessState::Stopped ? "Stopped" : "Finished");
@@ -231,19 +397,13 @@ int wmain(int argc, wchar_t* argv[])
         reportResources(result.resources);
     }
 
-    if (stderrNeedsNewline &&
+    if (output.stderrNeedsNewline &&
         (result.state == ProcessState::Failed || result.stdoutMayBeIncomplete ||
          result.stderrMayBeIncomplete || result.errorCode != 0))
         std::fputs("\r\n", stderr);
     if (result.state == ProcessState::Failed)
         std::fputs("[BuildScope] Status: Failed\r\n", stderr);
-    if (result.stdoutMayBeIncomplete)
-        std::fputs("Warning: stdout remained open after the child exited.\r\n", stderr);
-    if (result.stderrMayBeIncomplete)
-        std::fputs("Warning: stderr remained open after the child exited.\r\n", stderr);
-    if (result.errorCode != 0)
-        std::fprintf(stderr, "%ls failed. Error: %u\r\n", result.errorOperation.c_str(),
-                     static_cast<unsigned>(result.errorCode));
+    reportProcessErrors(result);
 
     return result.completed && result.errorCode == 0 ? 0 : 1;
 }
